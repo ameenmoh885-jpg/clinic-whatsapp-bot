@@ -1,15 +1,6 @@
 """
 بوت واتساب للعيادات (السوق الخليجي) - WhatsApp Clinic Bot
 ======================================================
-المميزات:
-1. استقبال والرد على رسائل واتساب عبر Meta WhatsApp Cloud API (Webhook).
-2. محادثة ذكية باللهجة الخليجية المهذبة مع ضوابط صارمة لمنع الهلوسة أو تقديم استشارات طبية.
-3. حجز، تعديل، وإلغاء المواعيد مع الربط بـ Google Calendar (ومخزن SQLite محلي احتياطي للتجربة الفورية).
-4. إرسال تذكيرات تلقائية للمرضى قبل الموعد بـ 24 ساعة وقبل الموعد بساعتين عبر APScheduler.
-5. تحويل المحادثة لموظف الاستقبال (Human Handoff) في الحالات الطارئة أو عند طلب المريض.
-
-المتطلبات (requirements.txt):
-fastapi uvicorn httpx apscheduler python-dotenv google-genai google-api-python-client google-auth
 """
 
 import os
@@ -46,7 +37,6 @@ GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service_
 RECEPTION_ALERT_PHONE = os.getenv("RECEPTION_ALERT_PHONE", "")
 DB_PATH = os.getenv("DB_PATH", "clinic_bot.db")
 
-# بيانات العيادة (عدّلها حسب بيانات كل عيادة)
 CLINIC_PROFILE = {
     "name": os.getenv("CLINIC_NAME", "عيادة النخبة التخصصية"),
     "city": os.getenv("CLINIC_CITY", "الرياض - حي العليا"),
@@ -82,7 +72,7 @@ SYSTEM_PROMPT = f"""
 """
 
 # ---------------------------------------------------------------------------
-# 2. قاعدة البيانات المحلية (SQLite) للمواعيد والتذكيرات وحالة التحويل
+# 2. قاعدة البيانات المحلية (SQLite)
 # ---------------------------------------------------------------------------
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
@@ -123,7 +113,7 @@ def get_conversation(phone: str) -> tuple[bool, list]:
 
 
 def save_conversation(phone: str, history: list, handoff: bool = False):
-    trimmed = history[-10:]  # حفظ آخر 10 رسائل فقط للحفاظ على السياق وتقليل التكلفة
+    trimmed = history[-10:]
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             """
@@ -140,7 +130,7 @@ def save_conversation(phone: str, history: list, handoff: bool = False):
 
 
 # ---------------------------------------------------------------------------
-# 3. التكامل مع Google Calendar (اختياري: يعمل تلقائياً عند توفر ملف الاعتماد)
+# 3. التكامل مع Google Calendar
 # ---------------------------------------------------------------------------
 def create_google_calendar_event(patient_name: str, phone: str, service: str, start_dt: datetime) -> Optional[str]:
     if not GOOGLE_CALENDAR_ID or not os.path.exists(GOOGLE_SERVICE_ACCOUNT_FILE):
@@ -172,7 +162,7 @@ def create_google_calendar_event(patient_name: str, phone: str, service: str, st
 
 
 # ---------------------------------------------------------------------------
-# 4. إرسال رسائل واتساب (WhatsApp Cloud API)
+# 4. إرسال رسائل واتساب (Meta Cloud API)
 # ---------------------------------------------------------------------------
 async def send_whatsapp_text(to_phone: str, message: str):
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
@@ -203,10 +193,6 @@ async def send_whatsapp_template_reminder(
     appt_time_str: str,
     template_name: str = "appointment_reminder_ar",
 ):
-    """
-    ملاحظة مهمة: لإرسال تذكير بعد مرور 24 ساعة من آخر رسالة للمريض،
-    تشترط Meta استخدام رسالة قالب معتمد (Message Template).
-    """
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
         logger.warning(
             f"[محاكاة تذكير قالب] إلى {to_phone}: مرحباً {patient_name}، نذكرك بموعدك ({service}) في {appt_time_str}"
@@ -307,14 +293,12 @@ async def check_and_send_reminders():
             diff_hours = (appt_dt - now).total_seconds() / 3600.0
             formatted_time = appt_dt.strftime("%Y-%m-%d الساعة %I:%M %p")
 
-            # تذكير قبل الموعد بـ 24 ساعة (نافذة بين 23 و 24.5 ساعة)
             if not r24 and 23.0 <= diff_hours <= 24.5:
                 await send_whatsapp_template_reminder(phone, name, service, formatted_time)
                 conn.execute("UPDATE appointments SET reminded_24h = 1 WHERE id = ?", (appt_id,))
                 conn.commit()
                 logger.info(f"تم إرسال تذكير 24 ساعة للموعد #{appt_id}")
 
-            # تذكير قبل الموعد بساعتين (نافذة بين 1.5 و 2.25 ساعة)
             elif not r2 and 1.5 <= diff_hours <= 2.25:
                 msg = (
                     f"هلا {name}، نذكرك بموعدك اليوم في {CLINIC_PROFILE['name']} "
@@ -379,7 +363,6 @@ async def receive_message(request: Request):
 
     handoff_active, history = get_conversation(from_phone)
     if handoff_active:
-        # البوت متوقف مؤقتاً لأن الموظف البشري يتعامل مع العميل
         return {"status": "handoff_active"}
 
     ai_result = await generate_ai_reply(user_text, history)
@@ -425,7 +408,12 @@ async def receive_message(request: Request):
     save_conversation(from_phone, history, handoff=False)
     await send_whatsapp_text(from_phone, reply_text)
     return {"status": "ok"}
-    @app.post("/twilio-webhook")
+
+
+# ---------------------------------------------------------------------------
+# 8. مسار Twilio WhatsApp Sandbox (للتجربة الفورية من جوالك)
+# ---------------------------------------------------------------------------
+@app.post("/twilio-webhook")
 async def receive_twilio_message(request: Request):
     from urllib.parse import parse_qs
     from xml.sax.saxutils import escape
@@ -474,4 +462,3 @@ async def receive_twilio_message(request: Request):
 
     twiml = f"<Response><Message>{escape(reply_text)}</Message></Response>"
     return Response(content=twiml, media_type="application/xml")
-
