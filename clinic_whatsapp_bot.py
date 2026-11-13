@@ -425,3 +425,53 @@ async def receive_message(request: Request):
     save_conversation(from_phone, history, handoff=False)
     await send_whatsapp_text(from_phone, reply_text)
     return {"status": "ok"}
+    @app.post("/twilio-webhook")
+async def receive_twilio_message(request: Request):
+    from urllib.parse import parse_qs
+    from xml.sax.saxutils import escape
+
+    raw_body = (await request.body()).decode("utf-8")
+    form = parse_qs(raw_body)
+    from_phone = form.get("From", [""])[0].replace("whatsapp:", "").strip()
+    user_text = form.get("Body", [""])[0].strip()
+
+    if not from_phone or not user_text:
+        return Response(content="<Response></Response>", media_type="application/xml")
+
+    handoff_active, history = get_conversation(from_phone)
+    if handoff_active:
+        return Response(content="<Response></Response>", media_type="application/xml")
+
+    ai_result = await generate_ai_reply(user_text, history)
+    reply_text = ai_result.get("reply", "حياك الله، كيف أقدر أساعدك؟")
+    action = ai_result.get("action", "none")
+    booking = ai_result.get("booking")
+
+    if action == "book" and isinstance(booking, dict):
+        try:
+            start_dt = datetime.fromisoformat(booking["datetime_iso"])
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=TIMEZONE)
+            cal_id = create_google_calendar_event(
+                booking["patient_name"], from_phone, booking["service"], start_dt
+            )
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO appointments (patient_phone, patient_name, service, appointment_dt, calendar_event_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (from_phone, booking["patient_name"], booking["service"], start_dt.isoformat(), cal_id),
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.error(f"تعذر إتمام الحجز عبر Twilio: {exc}")
+            reply_text = "المعذرة، صار خطأ بسيط في تسجيل الموعد. ممكن تأكد لي التاريخ والوقت مرة ثانية؟"
+
+    history.append({"role": "user", "text": user_text})
+    history.append({"role": "assistant", "text": reply_text})
+    save_conversation(from_phone, history, handoff=(action == "handoff"))
+
+    twiml = f"<Response><Message>{escape(reply_text)}</Message></Response>"
+    return Response(content=twiml, media_type="application/xml")
+
