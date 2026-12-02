@@ -544,4 +544,5 @@ async def receive_green_message(request: Request):
     save_conversation(from_phone, history, handoff=(action == "handoff"))
     await send_green_message(chat_id, reply_text)
     return {"status": "ok"}
+GREEN_API_URL = os.getenv("GREEN_API_URL", "https://api.green-api.com")
 
