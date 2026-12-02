@@ -462,3 +462,86 @@ async def receive_twilio_message(request: Request):
 
     twiml = f"<Response><Message>{escape(reply_text)}</Message></Response>"
     return Response(content=twiml, media_type="application/xml")
+    GREEN_API_URL = os.getenv("GREEN_API_URL", "https://api.green-api.com")
+GREEN_ID_INSTANCE = os.getenv("GREEN_ID_INSTANCE", "")
+GREEN_API_TOKEN = os.getenv("GREEN_API_TOKEN", "")
+
+
+async def send_green_message(chat_id: str, message: str):
+    if not GREEN_ID_INSTANCE or not GREEN_API_TOKEN:
+        logger.error("بيانات Green-API غير مضافة في Environment Variables.")
+        return
+    url = f"{GREEN_API_URL.rstrip('/')}/waInstance{GREEN_ID_INSTANCE}/sendMessage/{GREEN_API_TOKEN}"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(url, json={"chatId": chat_id, "message": message})
+        if resp.status_code >= 400:
+            logger.error(f"خطأ في إرسال رسالة Green-API: {resp.status_code} - {resp.text}")
+
+
+@app.post("/green-webhook")
+async def receive_green_message(request: Request):
+    body = await request.json()
+    if body.get("typeWebhook") != "incomingMessageReceived":
+        return {"status": "ignored"}
+
+    sender_data = body.get("senderData", {})
+    chat_id = sender_data.get("chatId", "")
+    if not chat_id.endswith("@c.us"):
+        return {"status": "ignored_group"}
+
+    msg_data = body.get("messageData", {})
+    msg_type = msg_data.get("typeMessage")
+    if msg_type == "textMessage":
+        user_text = msg_data.get("textMessageData", {}).get("textMessage", "").strip()
+    elif msg_type == "extendedTextMessage":
+        user_text = msg_data.get("extendedTextMessageData", {}).get("text", "").strip()
+    else:
+        await send_green_message(chat_id, "حياك الله! حالياً أستقبل الرسائل النصية فقط، تفضل اكتب استفسارك.")
+        return {"status": "non_text"}
+
+    if not user_text:
+        return {"status": "empty"}
+
+    from_phone = chat_id.replace("@c.us", "")
+    handoff_active, history = get_conversation(from_phone)
+    if handoff_active:
+        return {"status": "handoff_active"}
+
+    ai_result = await generate_ai_reply(user_text, history)
+    reply_text = ai_result.get("reply", "حياك الله، كيف أقدر أساعدك؟")
+    action = ai_result.get("action", "none")
+    booking = ai_result.get("booking")
+
+    if action == "book" and isinstance(booking, dict):
+        try:
+            start_dt = datetime.fromisoformat(booking["datetime_iso"])
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=TIMEZONE)
+            cal_id = create_google_calendar_event(
+                booking["patient_name"], from_phone, booking["service"], start_dt
+            )
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO appointments (patient_phone, patient_name, service, appointment_dt, calendar_event_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (from_phone, booking["patient_name"], booking["service"], start_dt.isoformat(), cal_id),
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.error(f"تعذر إتمام الحجز عبر Green-API: {exc}")
+            reply_text = "المعذرة، صار خطأ بسيط في تسجيل الموعد. ممكن تأكد لي التاريخ والوقت مرة ثانية؟"
+
+    elif action == "handoff" and RECEPTION_ALERT_PHONE:
+        await send_green_message(
+            f"{RECEPTION_ALERT_PHONE}@c.us",
+            f"تنبيه تحويل محادثة: المريض ({from_phone}) يحتاج متابعة من الاستقبال.\nآخر رسالة: {user_text}",
+        )
+
+    history.append({"role": "user", "text": user_text})
+    history.append({"role": "assistant", "text": reply_text})
+    save_conversation(from_phone, history, handoff=(action == "handoff"))
+    await send_green_message(chat_id, reply_text)
+    return {"status": "ok"}
+
