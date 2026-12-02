@@ -33,6 +33,11 @@ WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v21.0")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GOOGLE_CALENDAR_ID = os.getenv("GOOGLE_CALENDAR_ID", "")
 GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service_account.json")
+GOOGLE_SHEET_WEBHOOK_URL = os.getenv("GOOGLE_SHEET_WEBHOOK_URL", "")
+
+GREEN_API_URL = os.getenv("GREEN_API_URL", "https://api.green-api.com")
+GREEN_ID_INSTANCE = os.getenv("GREEN_ID_INSTANCE", "")
+GREEN_API_TOKEN = os.getenv("GREEN_API_TOKEN", "")
 
 RECEPTION_ALERT_PHONE = os.getenv("RECEPTION_ALERT_PHONE", "")
 DB_PATH = os.getenv("DB_PATH", "clinic_bot.db")
@@ -130,7 +135,7 @@ def save_conversation(phone: str, history: list, handoff: bool = False):
 
 
 # ---------------------------------------------------------------------------
-# 3. التكامل مع Google Calendar
+# 3. التكامل مع Google Calendar و Google Sheets
 # ---------------------------------------------------------------------------
 def create_google_calendar_event(patient_name: str, phone: str, service: str, start_dt: datetime) -> Optional[str]:
     if not GOOGLE_CALENDAR_ID or not os.path.exists(GOOGLE_SERVICE_ACCOUNT_FILE):
@@ -161,8 +166,27 @@ def create_google_calendar_event(patient_name: str, phone: str, service: str, st
         return None
 
 
+async def save_to_google_sheet(patient_name: str, patient_phone: str, service: str, appointment_dt: str):
+    if not GOOGLE_SHEET_WEBHOOK_URL:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            await client.post(
+                GOOGLE_SHEET_WEBHOOK_URL,
+                json={
+                    "patient_name": patient_name,
+                    "patient_phone": patient_phone,
+                    "service": service,
+                    "appointment_dt": appointment_dt,
+                    "status": "مؤكد",
+                },
+            )
+    except Exception as exc:
+        logger.error(f"فشل حفظ الحجز في Google Sheet: {exc}")
+
+
 # ---------------------------------------------------------------------------
-# 4. إرسال رسائل واتساب (Meta Cloud API)
+# 4. إرسال رسائل واتساب (Meta Cloud API و Green-API)
 # ---------------------------------------------------------------------------
 async def send_whatsapp_text(to_phone: str, message: str):
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
@@ -229,6 +253,17 @@ async def send_whatsapp_template_reminder(
             logger.error(f"خطأ في إرسال قالب التذكير: {resp.status_code} - {resp.text}")
 
 
+async def send_green_message(chat_id: str, message: str):
+    if not GREEN_ID_INSTANCE or not GREEN_API_TOKEN:
+        logger.error("بيانات Green-API غير مضافة في Environment Variables.")
+        return
+    url = f"{GREEN_API_URL.rstrip('/')}/waInstance{GREEN_ID_INSTANCE}/sendMessage/{GREEN_API_TOKEN}"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(url, json={"chatId": chat_id, "message": message})
+        if resp.status_code >= 400:
+            logger.error(f"خطأ في إرسال رسالة Green-API: {resp.status_code} - {resp.text}")
+
+
 # ---------------------------------------------------------------------------
 # 5. محرك الذكاء الاصطناعي (Gemini API)
 # ---------------------------------------------------------------------------
@@ -252,7 +287,7 @@ async def generate_ai_reply(user_message: str, history: list) -> dict:
             f"رسالة المريض الجديدة: {user_message}"
         )
         response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
             contents=prompt_context,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
@@ -294,7 +329,13 @@ async def check_and_send_reminders():
             formatted_time = appt_dt.strftime("%Y-%m-%d الساعة %I:%M %p")
 
             if not r24 and 23.0 <= diff_hours <= 24.5:
-                await send_whatsapp_template_reminder(phone, name, service, formatted_time)
+                if GREEN_ID_INSTANCE and GREEN_API_TOKEN:
+                    await send_green_message(
+                        f"{phone}@c.us",
+                        f"مرحباً {name}، نذكرك بموعدك القادم في {CLINIC_PROFILE['name']} ({service}) بتاريخ {formatted_time}. نتشرف بخدمتك!",
+                    )
+                else:
+                    await send_whatsapp_template_reminder(phone, name, service, formatted_time)
                 conn.execute("UPDATE appointments SET reminded_24h = 1 WHERE id = ?", (appt_id,))
                 conn.commit()
                 logger.info(f"تم إرسال تذكير 24 ساعة للموعد #{appt_id}")
@@ -304,7 +345,10 @@ async def check_and_send_reminders():
                     f"هلا {name}، نذكرك بموعدك اليوم في {CLINIC_PROFILE['name']} "
                     f"({service}) الساعة {appt_dt.strftime('%I:%M %p')}. ننتظرك بالسلامة!"
                 )
-                await send_whatsapp_text(phone, msg)
+                if GREEN_ID_INSTANCE and GREEN_API_TOKEN:
+                    await send_green_message(f"{phone}@c.us", msg)
+                else:
+                    await send_whatsapp_text(phone, msg)
                 conn.execute("UPDATE appointments SET reminded_2h = 1 WHERE id = ?", (appt_id,))
                 conn.commit()
                 logger.info(f"تم إرسال تذكير ساعتين للموعد #{appt_id}")
@@ -387,6 +431,9 @@ async def receive_message(request: Request):
                     (from_phone, booking["patient_name"], booking["service"], start_dt.isoformat(), cal_id),
                 )
                 conn.commit()
+            await save_to_google_sheet(
+                booking["patient_name"], from_phone, booking["service"], start_dt.strftime("%Y-%m-%d %I:%M %p")
+            )
         except Exception as exc:
             logger.error(f"تعذر إتمام الحجز: {exc}")
             reply_text = "المعذرة، صار خطأ بسيط في تسجيل الموعد. ممكن تأكد لي التاريخ والوقت مرة ثانية؟"
@@ -411,7 +458,7 @@ async def receive_message(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# 8. مسار Twilio WhatsApp Sandbox (للتجربة الفورية من جوالك)
+# 8. مسار Twilio WhatsApp Sandbox
 # ---------------------------------------------------------------------------
 @app.post("/twilio-webhook")
 async def receive_twilio_message(request: Request):
@@ -452,6 +499,9 @@ async def receive_twilio_message(request: Request):
                     (from_phone, booking["patient_name"], booking["service"], start_dt.isoformat(), cal_id),
                 )
                 conn.commit()
+            await save_to_google_sheet(
+                booking["patient_name"], from_phone, booking["service"], start_dt.strftime("%Y-%m-%d %I:%M %p")
+            )
         except Exception as exc:
             logger.error(f"تعذر إتمام الحجز عبر Twilio: {exc}")
             reply_text = "المعذرة، صار خطأ بسيط في تسجيل الموعد. ممكن تأكد لي التاريخ والوقت مرة ثانية؟"
@@ -462,22 +512,11 @@ async def receive_twilio_message(request: Request):
 
     twiml = f"<Response><Message>{escape(reply_text)}</Message></Response>"
     return Response(content=twiml, media_type="application/xml")
-    GREEN_API_URL = os.getenv("GREEN_API_URL", "https://api.green-api.com")
-GREEN_ID_INSTANCE = os.getenv("GREEN_ID_INSTANCE", "")
-GREEN_API_TOKEN = os.getenv("GREEN_API_TOKEN", "")
 
 
-async def send_green_message(chat_id: str, message: str):
-    if not GREEN_ID_INSTANCE or not GREEN_API_TOKEN:
-        logger.error("بيانات Green-API غير مضافة في Environment Variables.")
-        return
-    url = f"{GREEN_API_URL.rstrip('/')}/waInstance{GREEN_ID_INSTANCE}/sendMessage/{GREEN_API_TOKEN}"
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(url, json={"chatId": chat_id, "message": message})
-        if resp.status_code >= 400:
-            logger.error(f"خطأ في إرسال رسالة Green-API: {resp.status_code} - {resp.text}")
-
-
+# ---------------------------------------------------------------------------
+# 9. مسار Green-API (الربط المباشر بواتساب)
+# ---------------------------------------------------------------------------
 @app.post("/green-webhook")
 async def receive_green_message(request: Request):
     body = await request.json()
@@ -529,6 +568,9 @@ async def receive_green_message(request: Request):
                     (from_phone, booking["patient_name"], booking["service"], start_dt.isoformat(), cal_id),
                 )
                 conn.commit()
+            await save_to_google_sheet(
+                booking["patient_name"], from_phone, booking["service"], start_dt.strftime("%Y-%m-%d %I:%M %p")
+            )
         except Exception as exc:
             logger.error(f"تعذر إتمام الحجز عبر Green-API: {exc}")
             reply_text = "المعذرة، صار خطأ بسيط في تسجيل الموعد. ممكن تأكد لي التاريخ والوقت مرة ثانية؟"
@@ -544,5 +586,3 @@ async def receive_green_message(request: Request):
     save_conversation(from_phone, history, handoff=(action == "handoff"))
     await send_green_message(chat_id, reply_text)
     return {"status": "ok"}
-GREEN_API_URL = os.getenv("GREEN_API_URL", "https://api.green-api.com")
-
